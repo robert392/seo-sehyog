@@ -1,0 +1,1782 @@
+"""
+Sehyog AI Studio — AI automation & SEO dashboard for www.sehyog.co.uk
+Single-file build. Streamlit Community Cloud main file: streamlit_app.py
+
+Secrets (App → Settings → Secrets):
+    GEMINI_API_KEY = "your-key"
+
+Panel 1 (Content Studio) is live: research → SEO strategy → draft → humanize → publish pack.
+Panels 2–5 are reserved slots that unlock phase by phase.
+"""
+APP_VERSION = "1.5"
+
+import streamlit as st
+
+st.set_page_config(page_title="Sehyog AI Studio", page_icon="S", layout="wide", initial_sidebar_state="collapsed")
+
+from urllib.parse import urlparse, quote_plus
+import concurrent.futures as cf
+import datetime as _dt
+import datetime as dt
+import html as _h
+import io
+import json
+import os
+import re
+import statistics
+import time
+
+from bs4 import BeautifulSoup
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas as rl_canvas
+from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, ListFlowable, ListItem,
+                                HRFlowable, KeepTogether, PageBreak)
+import pandas as pd
+import requests
+
+
+class _Section:
+    """Lets each section keep its short prefix (cfg., ai., th., pdf., rs., seo.) inside one file."""
+    def __getattr__(self, name):
+        return globals()[name]
+
+
+cfg = ai = th = pdf = rs = seo = _Section()
+
+
+
+# ====================================================================================================
+# CONFIGURATION
+# ====================================================================================================
+def _secret(name: str, default: str = "") -> str:
+    """Streamlit secrets → environment variable → default. Never raises."""
+    try:
+        import streamlit as st
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    return str(os.environ.get(name, default)).strip()
+
+
+BRAND = _secret("SEHYOG_BRAND", "Sehyog Academy")
+SITE_URL = _secret("SEHYOG_SITE_URL", "https://www.sehyog.co.uk").rstrip("/")
+SITEMAP_URL = _secret("SEHYOG_SITEMAP_URL", SITE_URL + "/sitemap.xml")
+BLOG_BASE = _secret("SEHYOG_BLOG_BASE", SITE_URL + "/blog/")          # used for schema URLs
+ABOUT = _secret("SEHYOG_ABOUT", (
+    "Sehyog Academy is a UK tuition and exam-preparation provider offering expert tuition and mock exams "
+    "for 11+, KS2, KS3, GCSE and A-Level, online and in person, with personalised learning and detailed "
+    "performance analysis for every student."))
+CONTACT = _secret("SEHYOG_CONTACT", "WhatsApp +44 7464 772331")
+PDF_AUTHOR = _secret("PDF_AUTHOR", BRAND)
+
+# Known site pages for internal linking (title|url per line). Auto-discovered pages are added at runtime.
+KNOWN_PAGES = [l.split("|", 1) for l in _secret("SEHYOG_PAGES", "").splitlines() if "|" in l]
+KNOWN_PAGES = [(t.strip(), u.strip()) for t, u in KNOWN_PAGES] or [("Sehyog Academy home", SITE_URL + "/")]
+
+# Market
+MARKET = "United Kingdom"
+LANG = "en-GB"
+AUDIENCE_DEFAULT = "UK parents and students preparing for 11+, KS2, KS3, GCSE and A-Level"
+
+# AI engine (key comes only from Secrets — never shown in the interface)
+GEMINI_API_KEY = _secret("GEMINI_API_KEY")
+
+
+KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "gemini_api_key", "GEMINI_KEY", "api_key")
+
+
+def gemini_key():
+    """Read live every time (no restart needed). Accepts common names and [sections] in Secrets."""
+    try:
+        sec = st.secrets
+        for n in KEY_NAMES:
+            if n in sec and isinstance(sec[n], str) and sec[n].strip():
+                return sec[n].strip()
+        for k in sec:                                  # e.g. [gemini] api_key = "..."
+            v = sec[k]
+            if hasattr(v, "keys"):
+                for n in KEY_NAMES:
+                    if n in v and isinstance(v[n], str) and v[n].strip():
+                        return v[n].strip()
+    except Exception:
+        pass
+    for n in KEY_NAMES:
+        if os.environ.get(n, "").strip():
+            return os.environ[n].strip()
+    return ""
+GEMINI_MODEL = _secret("GEMINI_MODEL", "")          # empty = pick the best model this key can use
+GEMINI_MIN_INTERVAL = float(_secret("GEMINI_MIN_INTERVAL", "4"))
+
+CONTENT_TYPES = ["Blog article", "Service / landing page", "Exam guide", "FAQ page"]
+TONES = ["Warm and authoritative", "Friendly and conversational", "Professional and concise"]
+YEAR = _dt.date.today().year
+
+
+# ====================================================================================================
+# AI ENGINE (Gemini free tier)
+# ====================================================================================================
+_client = None
+_types = None
+_last_call = [0.0]
+
+
+class LLMError(Exception):
+    """Clean, user-facing engine error."""
+
+
+def engine_status():
+    """(ready, reason) for the header and a precise message when the engine is offline."""
+    if not (cfg.gemini_key() or "").strip():
+        return False, ("AI engine not connected: no GEMINI_API_KEY found in this app's Secrets. "
+                       "Open this app's ⋮ → Settings → Secrets, add it, save, then reboot the app.")
+    try:
+        return get_client() is not None, ""
+    except LLMError as e:
+        return False, str(e)
+
+
+def get_client(api_key=None):
+    """google-genai client, or None when the engine isn't configured."""
+    global _client, _types
+    key = (api_key or cfg.gemini_key() or "").strip()
+    if not key:
+        return None
+    if _client is not None and getattr(_client, "_sehyog_key", None) == key:
+        return _client
+    try:
+        from google import genai
+        from google.genai import types
+        _client = genai.Client(api_key=key)
+        _client._sehyog_key = key
+        _types = types
+        return _client
+    except Exception as e:
+        raise LLMError(f"AI engine could not start: {e}")
+
+
+def _wait_turn():
+    gap = cfg.GEMINI_MIN_INTERVAL - (time.time() - _last_call[0])
+    if gap > 0:
+        time.sleep(gap)
+
+
+MODEL_PREFERENCE = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+                    "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest",
+                    "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+_SKIP_MODEL = re.compile(r"image|tts|live|audio|embed|transcribe|omni|vision|thinking-exp|learnlm|gemma|aqa|robotics", re.I)
+_bad_models = set()
+
+
+def _is_model_error(m):
+    low = m.lower()
+    return ("not_found" in low or "404" in low or ("model" in low and ("not available" in low or "not supported" in low
+            or "no longer" in low or "permission" in low or "access" in low)))
+
+
+def model_candidates(client):
+    """Configured model first (if set), then every text Flash model this key can use, newest first."""
+    names = []
+    try:
+        for m in client.models.list():
+            n = (getattr(m, "name", "") or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if n.startswith("gemini") and "flash" in n and not _SKIP_MODEL.search(n) and \
+                    (not actions or "generateContent" in actions):
+                names.append(n)
+    except Exception:
+        pass
+
+    def rank(n):
+        pref = MODEL_PREFERENCE.index(n) if n in MODEL_PREFERENCE else 99
+        ver = re.findall(r"(\d+(?:\.\d+)?)", n)
+        return (pref, "preview" in n, "lite" in n, -(float(ver[0]) if ver else 0.0))
+    discovered = sorted(set(names), key=rank)
+    ordered = ([cfg.GEMINI_MODEL] if cfg.GEMINI_MODEL else []) + discovered + MODEL_PREFERENCE
+    return [m for m in dict.fromkeys(ordered) if m and m not in _bad_models]
+
+
+def active_model(client):
+    try:
+        cached = st.session_state.get("_sx_model")
+    except Exception:
+        cached = None
+    if cached and cached not in _bad_models:
+        return cached
+    cands = model_candidates(client)
+    return cands[0] if cands else "gemini-flash-latest"
+
+
+def _remember_model(name):
+    try:
+        st.session_state["_sx_model"] = name
+    except Exception:
+        pass
+
+
+def _friendly(e):
+    m = str(e)
+    if "API key not valid" in m or "API_KEY_INVALID" in m or "UNAUTHENTICATED" in m:
+        return "The AI engine key was rejected by Google. Create a new key at aistudio.google.com/apikey and update Secrets."
+    if "429" in m or "RESOURCE_EXHAUSTED" in m:
+        return "The AI engine is at its free-tier limit. Please try again in a minute."
+    if _is_model_error(m):
+        return "No Gemini model is available for this key. Create a key in Google AI Studio and try again."
+    return f"AI engine error: {m[:220]}"
+
+
+def _config(system=None, temperature=0.7, grounded=False, json_mode=False):
+    kw = {"temperature": temperature}
+    if system:
+        kw["system_instruction"] = system
+    if grounded:
+        kw["tools"] = [_types.Tool(google_search=_types.GoogleSearch())]
+    if json_mode:
+        kw["response_mime_type"] = "application/json"
+    return _types.GenerateContentConfig(**kw)
+
+
+def _sources(resp):
+    out, seen = [], set()
+    try:
+        gm = resp.candidates[0].grounding_metadata
+        for ch in (getattr(gm, "grounding_chunks", None) or []):
+            web = getattr(ch, "web", None)
+            if web and web.uri and web.uri not in seen:
+                seen.add(web.uri)
+                out.append({"title": (web.title or "").strip(), "uri": web.uri})
+    except Exception:
+        pass
+    return out
+
+
+def ask(prompt, system=None, temperature=0.7, grounded=False, json_mode=False, retries=3, api_key=None):
+    """One call with retries and automatic model fallback. Returns (text, sources). Raises LLMError."""
+    client = get_client(api_key)
+    if client is None:
+        raise LLMError("AI engine is not configured.")
+    last, attempt, switches = None, 0, 0
+    while attempt < retries:
+        model = active_model(client)
+        _wait_turn()
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt,
+                                                  config=_config(system, temperature, grounded, json_mode))
+            _last_call[0] = time.time()
+            _remember_model(model)
+            text = (getattr(resp, "text", None) or "").strip()
+            if text:
+                return text, (_sources(resp) if grounded else [])
+            last = LLMError("The AI engine returned an empty response.")
+            attempt += 1
+        except Exception as e:
+            _last_call[0] = time.time()
+            msg = str(e)
+            if _is_model_error(msg) and switches < 8:       # model retired / not allowed → try the next one
+                _bad_models.add(model)
+                st.session_state.pop("_sx_model", None)
+                switches += 1
+                continue
+            if grounded and ("search" in msg.lower() or "tool" in msg.lower() or "grounding" in msg.lower()
+                             or "billing" in msg.lower() or "429" in msg):
+                grounded = False                             # search grounding unavailable → continue ungrounded
+                continue
+            last = LLMError(_friendly(e))
+            if "rejected" in str(last):
+                break
+            attempt += 1
+            time.sleep(20 * attempt if "limit" in str(last) else 3 * attempt)
+    raise last or LLMError("AI engine error.")
+
+
+def ask_json(prompt, system=None, temperature=0.5, api_key=None):
+    text, _ = ask(prompt, system, temperature, json_mode=True, api_key=api_key)
+    data = parse_json(text)
+    if data is None:
+        raise LLMError("The AI engine returned an unreadable plan.")
+    return data
+
+
+def stream(prompt, system=None, temperature=0.7, api_key=None):
+    """Yield text chunks live. Falls back to a full call (with model fallback) if streaming fails before any text."""
+    client = get_client(api_key)
+    if client is None:
+        raise LLMError("AI engine is not configured.")
+    _wait_turn()
+    got_any = False
+    model = active_model(client)
+    try:
+        for chunk in client.models.generate_content_stream(model=model, contents=prompt,
+                                                           config=_config(system, temperature)):
+            t = getattr(chunk, "text", None)
+            if t:
+                got_any = True
+                yield t
+        _last_call[0] = time.time()
+        if got_any:
+            _remember_model(model)
+            return
+    except Exception as e:
+        _last_call[0] = time.time()
+        if got_any:
+            raise LLMError(_friendly(e))
+        if _is_model_error(str(e)):
+            _bad_models.add(model)
+            st.session_state.pop("_sx_model", None)
+    yield ask(prompt, system, temperature, api_key=api_key)[0]
+
+
+def parse_json(text):
+    if not text:
+        return None
+    t = re.sub(r"```(?:json)?", "", text).strip()
+    try:
+        return json.loads(t)
+    except Exception:
+        m = re.search(r"\{.*\}", t, flags=re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
+# ───────────────────────── humanizer ─────────────────────────
+AI_CLICHES = ["in today's fast-paced world", "in today's digital age", "in today's competitive world",
+              "it is important to note", "it's important to note", "it is worth noting", "in conclusion",
+              "navigating the complexities", "navigate the complexities", "unlock your potential",
+              "unlock their full potential", "game-changer", "game changer", "delve", "delving", "crucial",
+              "furthermore", "moreover", "holistic", "paramount", "leverage", "leveraging", "embark",
+              "embarking", "tapestry", "realm", "landscape", "elevate", "empower", "foster", "pivotal",
+              "seamless", "robust", "ever-evolving", "testament", "dive into", "look no further",
+              "cutting-edge", "plethora", "myriad", "harness", "unleash", "vital", "comprehensive guide",
+              "in the realm of", "whether you're", "when it comes to", "a world of"]
+
+TONE_NOTES = {
+    "Warm and authoritative": "warm, reassuring and expert, like an experienced tutor speaking to a parent",
+    "Friendly and conversational": "friendly and natural, like a helpful teacher at a parents' evening",
+    "Professional and concise": "clear, confident and concise, like a respected school's official voice",
+}
+
+
+def humanizer_system(tone):
+    return f"""You are a senior UK copy editor for {cfg.BRAND}. Rewrite the draft so it reads as if an experienced person wrote it.
+Voice: {TONE_NOTES.get(tone, TONE_NOTES['Warm and authoritative'])}.
+Rules:
+- Keep the exact Markdown structure: H1, H2/H3 headings (light rewording allowed), lists, FAQ questions and every Markdown link.
+- Keep every fact, figure, keyword and claim. Never add statistics, results, prices or credentials.
+- Mix short sentences with longer ones. Use contractions and plain words. British English spelling.
+- Never use: {', '.join(AI_CLICHES)}.
+- No em dashes, no emojis, no rhetorical openers like "Let's" or "Have you ever wondered".
+Return ONLY the rewritten Markdown."""
+
+
+_RULES = [
+    (r"in today'?s (fast-paced|digital|competitive) (world|age),?\s*", ""),
+    (r"it(?: is|'s) (important|worth) (to note|noting) that\s*", ""), (r"\bin conclusion,?\s*", ""),
+    (r"\bfurthermore,?\s*", "Also, "), (r"\bmoreover,?\s*", "On top of that, "),
+    (r"\b(help )?unlock(ing)? (your|their) (full )?potential\b", "help them do their best"),
+    (r"\blet'?s delve into\b", "Here's"), (r"\bdelve into\b", "look at"), (r"\bdelving into\b", "looking at"),
+    (r"\bdive into\b", "look at"), (r"\bcrucial\b", "important"), (r"\bparamount\b", "essential"),
+    (r"\ba holistic\b", "an all-round"), (r"\bholistic\b", "all-round"), (r"\bleverag(e|ing)\b", "us\\1"),
+    (r"\bgame[- ]changer\b", "big help"), (r"\bnavigat(e|ing) the complexities of\b", "work through"),
+    (r"\bembark(ing)? on\b", "start\\1"), (r"\bempower\b", "help"), (r"\belevate\b", "lift"),
+    (r"\bfoster\b", "build"), (r"\bpivotal\b", "key"), (r"\bseamless(ly)?\b", "smooth\\1"),
+    (r"\brobust\b", "solid"), (r"\bvital\b", "important"), (r"\bplethora of\b", "lots of"),
+    (r"\bmyriad\b", "many"), (r"\bharness\b", "use"), (r"\bcutting-edge\b", "modern"),
+    (r"\bwhen it comes to\b", "for"), (r"\s—\s", ", "), (r"—", ", "),
+    (r"\bcolor\b", "colour"), (r"\borganiz", "organis"), (r"\brealiz", "realis"), (r"\bcenter\b", "centre"),
+    (r"\bmath\b", "maths"),
+]
+
+
+def rule_based_humanize(text):
+    out = []
+    for line in text.splitlines():
+        if re.match(r"^\s*https?://", line):
+            out.append(line); continue
+        for pat, rep in _RULES:
+            line = re.sub(pat, rep, line, flags=re.I)
+        line = re.sub(r"(^|[.!?]\s+|^#+\s+|^[-*]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), line)
+        out.append(re.sub(r"[ \t]{2,}", " ", line).rstrip())
+    return "\n".join(out).strip()
+
+
+def cleanup_cliches(text, tone, api_key=None):
+    """Second pass only if banned phrases slipped through."""
+    left = cliche_hits(text)
+    if not left:
+        return text, []
+    try:
+        fixed, _ = ask(f"Remove these words or phrases naturally ({', '.join(left)}). Keep everything else, "
+                       f"including links. Return only the Markdown:\n{text}",
+                       system=humanizer_system(tone), temperature=0.4, api_key=api_key)
+    except LLMError:
+        fixed = rule_based_humanize(text)
+    if cliche_hits(fixed):
+        fixed = rule_based_humanize(fixed)
+    return fixed, left
+
+
+# ───────────────────────── metrics ─────────────────────────
+def plain(md):
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", md)
+    t = re.sub(r"^#+\s*", "", t, flags=re.M)
+    t = re.sub(r"^\s*[-*]\s+", "", t, flags=re.M)
+    return re.sub(r"[*_`>]", "", t)
+
+
+def cliche_hits(text):
+    low = text.lower()
+    return [c for c in AI_CLICHES if re.search(r"(?<![a-z])" + re.escape(c) + r"(?![a-z])", low)]
+
+
+def _syllables(word):
+    w = word.lower()
+    groups = re.findall(r"[aeiouy]+", w)
+    n = len(groups) - (1 if w.endswith("e") and len(groups) > 1 else 0)
+    return max(1, n)
+
+
+def text_metrics(md):
+    p = plain(md)
+    sents = [s for s in re.split(r"(?<=[.!?])\s+|\n+", p) if len(s.split()) >= 3]
+    words = re.findall(r"[A-Za-z']+", p)
+    lens = [len(s.split()) for s in sents] or [0]
+    syl = sum(_syllables(w) for w in words) or 1
+    flesch = 206.835 - 1.015 * (len(words) / max(1, len(sents))) - 84.6 * (syl / max(1, len(words)))
+    return {"Words": len(words), "AI cliches": len(cliche_hits(md)),
+            "Avg sentence length": round(statistics.mean(lens), 1),
+            "Sentence variety": round(statistics.pstdev(lens), 1),
+            "Readability (Flesch)": round(flesch), "Em dashes": md.count("—")}
+
+
+# ====================================================================================================
+# THEME & ANIMATIONS
+# ====================================================================================================
+def _flat(s):
+    return "".join(line.strip() for line in s.splitlines())
+
+
+def esc(s):
+    return _h.escape(str(s))
+
+
+ICONS = {
+    "research": '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    "strategy": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>',
+    "draft": '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    "humanize": '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z"/><path d="M19 16l.7 1.8 1.8.7-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7Z"/>',
+    "publish": '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/><path d="m9 15 2 2 4-4"/>',
+    "lock": '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    "check": '<path d="M20 6 9 17l-5-5"/>',
+    "alert": '<circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16h.01"/>',
+}
+
+
+def icon(name, size=20):
+    return (f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{ICONS[name]}</svg>')
+
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+:root{--bg:#0A0F1E;--panel:#0F1629;--panel2:#131C33;--line:#1F2A44;--line2:#2A3758;--ink:#E7ECF6;--mute:#8C98B3;
+--accent:#5B7CFA;--accent2:#22C3E6;--ok:#2FBF8F;--warn:#E9A23B;--bad:#E5604D}
+html,body,.stApp,button,input,textarea{font-family:'Inter',system-ui,-apple-system,sans-serif!important}
+.stApp{background:var(--bg);color:var(--ink)}
+.stApp:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+background:radial-gradient(60% 40% at 80% -10%,rgba(91,124,250,.16),transparent 60%),
+radial-gradient(50% 35% at 0% 0%,rgba(34,195,230,.08),transparent 60%)}
+[data-testid="stHeader"]{background:transparent}
+[data-testid="stDecoration"],footer{display:none}
+/* top navigation */
+.sx-nav-wrap{margin:-6px 0 16px}
+div[data-testid="stHorizontalBlock"]:has(.sx-navmark) .stButton>button{background:transparent;border:1px solid var(--line2);color:var(--mute);font-weight:500;min-height:38px}
+div[data-testid="stHorizontalBlock"]:has(.sx-navmark) .stButton>button[kind="primary"]{background:rgba(91,124,250,.16);border-color:rgba(91,124,250,.55);color:#fff;box-shadow:none}
+.block-container{padding-top:2rem;max-width:1240px;position:relative;z-index:1}
+[data-testid="stSidebar"]{background:#0B1122;border-right:1px solid var(--line)}
+[data-testid="stSidebar"] .block-container{padding-top:1.4rem}
+h1,h2,h3,h4{color:var(--ink);letter-spacing:-.015em;font-weight:650}
+p,li,label{color:var(--ink)}
+.stTextInput input,.stTextArea textarea,.stNumberInput input,[data-baseweb="select"]>div{background:var(--panel)!important;
+border:1px solid var(--line2)!important;border-radius:10px!important;color:var(--ink)!important}
+.stTextInput input:focus,.stTextArea textarea:focus{border-color:var(--accent)!important;box-shadow:0 0 0 3px rgba(91,124,250,.18)!important}
+.stButton>button,.stDownloadButton>button{border-radius:10px;font-weight:600;border:1px solid var(--line2);background:var(--panel2);
+color:var(--ink);transition:all .2s ease;min-height:42px}
+.stButton>button:hover,.stDownloadButton>button:hover{border-color:var(--accent);color:#fff;transform:translateY(-1px)}
+.stButton>button[kind="primary"],.stDownloadButton>button[kind="primary"],[data-testid="stFormSubmitButton"]>button{border:0;color:#fff;
+background:linear-gradient(100deg,#4B6BF5,#5B7CFA 40%,#2FA9E0);box-shadow:0 6px 22px rgba(91,124,250,.28)}
+[data-testid="stSidebar"] .stButton>button{justify-content:flex-start;background:transparent;border:1px solid transparent;color:var(--mute);font-weight:500}
+[data-testid="stSidebar"] .stButton>button>div,[data-testid="stSidebar"] .stButton>button p{justify-content:flex-start;text-align:left;width:100%}
+[data-testid="stSidebar"] .stButton>button{padding-left:14px}
+[data-testid="stSidebar"] .stButton>button:hover{background:var(--panel2);color:var(--ink);transform:none}
+[data-testid="stSidebar"] .stButton>button[kind="primary"]{background:rgba(91,124,250,.14);border:1px solid rgba(91,124,250,.45);color:#fff;box-shadow:none}
+[data-testid="stExpander"]{background:var(--panel);border:1px solid var(--line)!important;border-radius:12px}
+[data-testid="stTabs"] button[role="tab"]{font-weight:600}
+[data-testid="stTabs"] h1{font-size:30px!important;line-height:1.25}[data-testid="stTabs"] h2{font-size:22px!important;margin-top:1.2em}
+[data-testid="stTabs"] h3{font-size:17px!important}[data-testid="stTabs"] p,[data-testid="stTabs"] li{font-size:15.5px;line-height:1.75;color:#D5DCEB}
+[data-testid="stTabs"] a{color:#8FB0FF}
+[data-testid="stCodeBlock"] pre{background:#0B1224!important;border:1px solid var(--line);border-radius:10px}
+/* brand + header */
+.sx-brand{display:flex;align-items:center;gap:10px;margin:0 0 18px 4px}
+.sx-mark{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-weight:700;color:#fff;
+background:linear-gradient(135deg,#4B6BF5,#22C3E6);box-shadow:0 4px 16px rgba(91,124,250,.35)}
+.sx-bn{font-weight:650;font-size:15px;line-height:1.15}.sx-bs{font-size:11.5px;color:var(--mute)}
+.sx-navlabel{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:#5E6B88;margin:14px 0 6px 6px}
+.sx-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+.sx-h1{font-size:26px;font-weight:700;margin:0;letter-spacing:-.02em}
+.sx-sub{color:var(--mute);font-size:14px;margin-top:4px}
+.sx-chips{display:flex;gap:8px;flex-wrap:wrap}
+.sx-chip{display:flex;align-items:center;gap:7px;font-size:12px;padding:6px 11px;border-radius:999px;border:1px solid var(--line2);
+background:var(--panel);color:var(--mute)}.sx-chip b{color:var(--ink);font-weight:600}
+.sx-dot{width:7px;height:7px;border-radius:50%}.sx-dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(47,191,143,.15);animation:breath 2s infinite}
+.sx-dot.off{background:#56617E}.sx-dot.warn{background:var(--warn)}
+@keyframes breath{50%{box-shadow:0 0 0 6px rgba(47,191,143,0)}}
+/* card */
+.sx-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:0 0 14px;position:relative;overflow:hidden}
+.sx-card.live:after{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:linear-gradient(90deg,transparent,var(--accent),var(--accent2),transparent);
+background-size:200% 100%;animation:scan 1.6s linear infinite}
+@keyframes scan{from{background-position:200% 0}to{background-position:-200% 0}}
+.sx-label{display:flex;align-items:center;gap:8px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mute);font-weight:600;margin-bottom:10px}
+.sx-eq{display:inline-flex;gap:2px;align-items:flex-end;height:10px}.sx-eq i{width:2px;background:var(--accent2);animation:eq 1s ease-in-out infinite}
+.sx-eq i:nth-child(2){animation-delay:.15s}.sx-eq i:nth-child(3){animation-delay:.3s}.sx-eq i:nth-child(4){animation-delay:.45s}
+@keyframes eq{0%,100%{height:3px}50%{height:10px}}
+/* pipeline */
+.sx-pipe{display:flex;align-items:stretch;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:10px}
+.sx-node{flex:1;min-width:0;display:flex;gap:11px;align-items:center;padding:10px 12px;border-radius:12px;border:1px solid transparent;transition:all .35s ease}
+.sx-ic{width:38px;height:38px;flex:none;border-radius:10px;display:grid;place-items:center;color:#6E7B99;background:var(--panel2);border:1px solid var(--line2);position:relative;transition:all .35s}
+.sx-nt{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sx-ns{font-size:11.5px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sx-node.active{background:rgba(91,124,250,.08);border-color:rgba(91,124,250,.35)}
+.sx-node.active .sx-ic{color:#fff;background:linear-gradient(135deg,#4B6BF5,#22A7E0);border-color:transparent}
+.sx-node.active .sx-ic:after{content:"";position:absolute;inset:-5px;border-radius:13px;border:2px solid transparent;border-top-color:var(--accent2);animation:spin .9s linear infinite}
+.sx-node.active .sx-ns{color:var(--accent2)}
+.sx-node.done .sx-ic{color:var(--ok);background:rgba(47,191,143,.1);border-color:rgba(47,191,143,.35)}
+.sx-node.done .sx-ns{color:var(--ok)}
+.sx-node.error .sx-ic{color:var(--bad);border-color:rgba(229,96,77,.5)}.sx-node.error .sx-ns{color:var(--bad)}
+.sx-link{flex:0 0 34px;align-self:center;height:2px;background:var(--line2);position:relative;overflow:hidden;border-radius:2px}
+.sx-link.flow:after{content:"";position:absolute;top:0;bottom:0;width:40%;background:linear-gradient(90deg,transparent,var(--accent2),transparent);animation:move 1s linear infinite}
+.sx-link.done{background:var(--ok)}
+@keyframes move{from{left:-40%}to{left:100%}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.sx-progress{height:4px;background:var(--line);border-radius:4px;overflow:hidden;margin:0 0 18px}
+.sx-progress i{display:block;height:100%;border-radius:4px;background:linear-gradient(90deg,#4B6BF5,#22C3E6,#4B6BF5);background-size:200% 100%;
+animation:scan 2s linear infinite;transition:width .6s ease}
+/* activity log */
+.sx-log{font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.75;color:#AAB5CE;max-height:230px;overflow:auto}
+.sx-log div{display:flex;gap:10px;animation:fadein .35s ease}
+.sx-log span.t{color:#56617E;flex:none}.sx-log span.ok{color:var(--ok);flex:none}
+.sx-log div:first-child span.ok{color:var(--accent2);animation:breathtxt 1s infinite}
+@keyframes fadein{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+@keyframes breathtxt{50%{opacity:.35}}
+/* live writer */
+.sx-writer{font-size:13.5px;line-height:1.7;color:#C9D2E6;max-height:420px;overflow:auto}
+.sx-writer:after{content:"";display:inline-block;width:7px;height:15px;margin-left:2px;vertical-align:-2px;background:var(--accent2);animation:breathtxt .8s step-end infinite}
+.sx-writer.done:after{display:none}
+.sx-writer .w1{font-size:18px;font-weight:700;color:#fff;margin:2px 0 6px}.sx-writer .w2{font-size:15px;font-weight:650;color:#fff;margin:10px 0 3px}
+.sx-writer .w3{font-weight:600;color:#E7ECF6;margin:8px 0 2px}.sx-writer .wl{padding-left:16px;position:relative}
+.sx-writer .wl:before{content:"";position:absolute;left:4px;top:.75em;width:5px;height:5px;border-radius:50%;background:var(--accent)}
+.sx-writer .wsp{height:6px}.sx-writer .lk{color:#8FB0FF;border-bottom:1px solid rgba(143,176,255,.4)}
+.sx-writer>div:last-child{display:inline}
+/* kpis */
+.sx-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:4px 0 14px}
+.sx-kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.sx-kpi .v{font-size:22px;font-weight:700}.sx-kpi .l{font-size:11.5px;color:var(--mute);margin-top:2px}
+.sx-kpi .v.ok{color:var(--ok)}.sx-kpi .v.warn{color:var(--warn)}
+/* chips list */
+.sx-tags{display:flex;flex-wrap:wrap;gap:6px}.sx-tag{font-size:12px;padding:4px 9px;border-radius:7px;background:var(--panel2);border:1px solid var(--line2);color:#C9D2E6}
+.sx-tag.p{background:rgba(91,124,250,.15);border-color:rgba(91,124,250,.45);color:#fff}
+/* empty + locked */
+.sx-empty{text-align:center;padding:40px 18px;color:var(--mute)}
+.sx-empty .ic{width:46px;height:46px;margin:0 auto 12px;border-radius:12px;display:grid;place-items:center;background:var(--panel2);border:1px solid var(--line2);color:var(--accent)}
+.sx-lock{padding:36px 28px}.sx-lock ul{color:var(--mute);line-height:1.9;margin:12px 0 0 0}
+.sx-phase{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.06em;padding:3px 9px;border-radius:6px;background:rgba(233,162,59,.12);color:var(--warn);border:1px solid rgba(233,162,59,.35)}
+.sx-check{display:flex;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+.sx-check:last-child{border-bottom:0}.sx-check .s{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;flex:none}
+.sx-check .s.ok{background:rgba(47,191,143,.12);color:var(--ok)}.sx-check .s.no{background:rgba(233,162,59,.12);color:var(--warn)}
+.sx-check .d{margin-left:auto;color:var(--mute);font-size:12px}
+.sx-src a{color:#8FB0FF;text-decoration:none}.sx-src a:hover{text-decoration:underline}
+.sx-src div{padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+@media (max-width:900px){.sx-pipe{flex-direction:column;gap:4px}.sx-link{flex:0 0 14px;width:2px;height:14px;margin-left:30px;align-self:flex-start}
+.sx-link.flow:after{width:100%;height:40%;animation:movey 1s linear infinite}.sx-kpis{grid-template-columns:repeat(2,1fr)}}
+@keyframes movey{from{top:-40%}to{top:100%}}
+</style>
+"""
+
+
+def inject():
+    st.markdown(CSS, unsafe_allow_html=True)
+
+
+def brand_block(brand, tagline):
+    initial = esc(brand[:1].upper())
+    st.markdown(_flat(f"""<div class="sx-brand"><div class="sx-mark">{initial}</div>
+    <div><div class="sx-bn">{esc(brand)}</div><div class="sx-bs">{esc(tagline)}</div></div></div>"""),
+                unsafe_allow_html=True)
+
+
+def header(title, subtitle, chips):
+    c = "".join(f'<span class="sx-chip"><span class="sx-dot {state}"></span>{esc(k)} <b>{esc(v)}</b></span>'
+                for k, v, state in chips)
+    st.markdown(_flat(f"""<div class="sx-head"><div><div class="sx-h1">{esc(title)}</div>
+    <div class="sx-sub">{esc(subtitle)}</div></div><div class="sx-chips">{c}</div></div>"""), unsafe_allow_html=True)
+
+
+STAGES = [("research", "Research", "Live web + search demand"), ("strategy", "SEO Strategy", "Keywords, outline, meta"),
+          ("draft", "Draft", "Expert article"), ("humanize", "Humanize", "Natural voice"),
+          ("publish", "Publish Pack", "QA, schema, PDF")]
+STATUS = {"idle": None, "active": "In progress", "done": "Complete", "error": "Needs attention"}
+
+
+def pipeline(states, progress=None):
+    parts = []
+    for i, (key, title, sub) in enumerate(STAGES):
+        s = states.get(key, "idle")
+        ic = icon("check" if s == "done" else "alert" if s == "error" else key)
+        parts.append(f'<div class="sx-node {s}"><div class="sx-ic">{ic}</div><div style="min-width:0">'
+                     f'<div class="sx-nt">{esc(title)}</div><div class="sx-ns">{esc(STATUS[s] or sub)}</div></div></div>')
+        if i < len(STAGES) - 1:
+            nxt = STAGES[i + 1][0]
+            link = "done" if s == "done" and states.get(nxt) in ("done", "active", "error") else \
+                   "flow" if s == "done" else ""
+            parts.append(f'<div class="sx-link {link}"></div>')
+    bar = f'<div class="sx-progress"><i style="width:{progress}%"></i></div>' if progress is not None else ""
+    return f'<div class="sx-pipe">{"".join(parts)}</div>{bar}'
+
+
+def card(inner, label=None, live=False, label_extra=""):
+    eq = '<span class="sx-eq"><i></i><i></i><i></i><i></i></span>' if live else ""
+    lab = f'<div class="sx-label">{eq}{esc(label)}{label_extra}</div>' if label else ""
+    return f'<div class="sx-card{" live" if live else ""}">{lab}{inner}</div>'
+
+
+def activity(lines, running=True):
+    rows = "".join(f'<div><span class="t">{esc(t)}</span><span class="ok">{"›" if running else "✓"}</span>'
+                   f'<span>{esc(m)}</span></div>' for t, m in reversed(lines[-40:]))
+    return card(f'<div class="sx-log">{rows}</div>', "Activity", live=running)
+
+
+def _md_lite(text):
+    """Readable live preview: headings, bullets, bold and links rendered; no raw Markdown symbols."""
+    import re as _re
+    out = []
+    for line in text.replace("\r", "").split("\n"):
+        e = esc(line)
+        e = _re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)?", r'<span class="lk">\1</span>', e)
+        e = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", e)
+        m = _re.match(r"^(#{1,3})\s+(.*)$", e)
+        if m:
+            out.append(f'<div class="w{len(m.group(1))}">{m.group(2)}</div>')
+        elif _re.match(r"^\s*[-*]\s+", e):
+            out.append('<div class="wl">' + _re.sub(r"^\s*[-*]\s+", "", e) + "</div>")
+        elif e.strip():
+            out.append(f"<div>{e}</div>")
+        else:
+            out.append('<div class="wsp"></div>')
+    return "".join(out)
+
+
+def writer(text, label, done=False):
+    body = _md_lite(text)
+    return card(f'<div class="sx-writer{" done" if done else ""}">{body}</div>', label, live=not done)
+
+
+def kpis(items):
+    cells = "".join(f'<div class="sx-kpi"><div class="v {cls}">{esc(v)}</div><div class="l">{esc(l)}</div></div>'
+                    for v, l, cls in items)
+    return f'<div class="sx-kpis">{cells}</div>'
+
+
+def tags(words, primary=None):
+    return '<div class="sx-tags">' + "".join(
+        f'<span class="sx-tag{" p" if primary and w.lower() == primary.lower() else ""}">{esc(w)}</span>' for w in words) + "</div>"
+
+
+def checklist(rows):
+    out = []
+    for r in rows:
+        ok = r["Status"] == "Pass"
+        out.append(f'<div class="sx-check"><span class="s {"ok" if ok else "no"}">{icon("check" if ok else "alert", 14)}</span>'
+                   f'<span>{esc(r["Check"])}</span><span class="d">{esc(r["Detail"])}</span></div>')
+    return "".join(out)
+
+
+def sources_list(items):
+    return '<div class="sx-src">' + "".join(
+        f'<div><a href="{esc(i["url"])}" target="_blank" rel="noopener">{esc(i.get("title") or i["url"])}</a>'
+        f'<div style="color:#5E6B88;font-size:11.5px;border:0;padding:2px 0 0">{esc(i.get("domain", ""))}</div></div>'
+        for i in items) + "</div>"
+
+
+def empty_state(title, text, ic="research"):
+    return card(f'<div class="sx-empty"><div class="ic">{icon(ic, 22)}</div><div style="color:#E7ECF6;font-weight:600;'
+                f'margin-bottom:4px">{esc(title)}</div><div style="font-size:13.5px">{esc(text)}</div></div>')
+
+
+def locked_panel(phase, title, items):
+    lis = "".join(f"<li>{esc(i)}</li>" for i in items)
+    st.markdown(card(_flat(f"""<div class="sx-lock"><div style="display:flex;align-items:center;gap:12px">
+    <div class="sx-ic" style="color:#8C98B3">{icon('lock')}</div><div><div style="font-size:18px;font-weight:650">{esc(title)}</div>
+    <span class="sx-phase">PHASE {phase} · AWAITING SIGN-OFF</span></div></div><ul>{lis}</ul></div>""")),
+                unsafe_allow_html=True)
+
+
+def now():
+    return _dt.datetime.now().strftime("%H:%M:%S")
+
+
+# ====================================================================================================
+# PDF EXPORT
+# ====================================================================================================
+_FONT_DIRS = ["/usr/share/fonts/truetype/dejavu", os.path.join(os.path.dirname(__file__), "fonts")]
+
+
+def _register_fonts():
+    """DejaVu (supports ₹ and curly quotes) if available, else Helvetica."""
+    for d in _FONT_DIRS:
+        reg, bold = os.path.join(d, "DejaVuSans.ttf"), os.path.join(d, "DejaVuSans-Bold.ttf")
+        if os.path.exists(reg) and os.path.exists(bold):
+            try:
+                pdfmetrics.registerFont(TTFont("Body", reg))
+                pdfmetrics.registerFont(TTFont("Body-Bold", bold))
+                obl = os.path.join(d, "DejaVuSans-Oblique.ttf")
+                pdfmetrics.registerFont(TTFont("Body-Italic", obl if os.path.exists(obl) else reg))
+                pdfmetrics.registerFontFamily("Body", normal="Body", bold="Body-Bold", italic="Body-Italic",
+                                              boldItalic="Body-Bold")
+                return "Body", "Body-Bold", True
+            except Exception:
+                pass
+    return "Helvetica", "Helvetica-Bold", False
+
+
+FONT, FONT_BOLD, UNICODE_OK = _register_fonts()
+INK, MUTED, LINK = colors.HexColor("#1F2328"), colors.HexColor("#5B6470"), colors.HexColor("#1A56C9")
+
+
+def make_styles():
+    """All paragraph styles defined up front."""
+    def ps(name, size, leading, bold=False, color=INK, **extra):
+        return ParagraphStyle(name, fontName=FONT_BOLD if bold else FONT, fontSize=size, leading=leading,
+                              textColor=color, alignment=TA_LEFT, **extra)
+    return {
+        "title": ps("title", 21, 27, bold=True, spaceAfter=6),
+        "byline": ps("byline", 9.5, 13, color=MUTED, spaceAfter=14),
+        "h2": ps("h2", 14.5, 19, bold=True, spaceBefore=14, spaceAfter=6),
+        "h3": ps("h3", 12, 16, bold=True, spaceBefore=10, spaceAfter=4),
+        "body": ps("body", 11, 16.5, spaceAfter=8),
+        "bullet": ps("bullet", 11, 16, spaceAfter=2),
+        "quote": ps("quote", 11, 16, color=MUTED, leftIndent=14, spaceAfter=8),
+        "meta": ps("meta", 9.5, 13.5, color=MUTED, spaceAfter=2),
+    }
+
+
+def _inline(text):
+    """Markdown inline → ReportLab mini-markup (escaped first)."""
+    t = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if not UNICODE_OK:
+        t = (t.replace("₹", "Rs. ").replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+             .replace("—", ", ").replace("–", "-").replace("…", "..."))
+    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", rf'<link href="\2" color="{LINK.hexval()}">\1</link>', t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"<i>\1</i>", t)
+    t = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", t)
+    t = re.sub(r"`([^`]+)`", r'<font face="Courier">\1</font>', t)
+    return t
+
+
+def markdown_to_flowables(md, st):
+    """Headings, paragraphs, bullet/numbered lists, quotes and rules."""
+    flow, para, items, kind = [], [], [], None
+    title = None
+
+    def flush_para():
+        if para:
+            flow.append(Paragraph(_inline(" ".join(para)), st["body"]))
+            para.clear()
+
+    def flush_list():
+        nonlocal kind
+        if items:
+            flow.append(ListFlowable([ListItem(Paragraph(_inline(i), st["bullet"]), leftIndent=14) for i in items],
+                                     bulletType="1" if kind == "ol" else "bullet", start=1 if kind == "ol" else "•", leftIndent=16,
+                                     bulletFontName=FONT, bulletFontSize=9 if kind != "ol" else 10.5,
+                                     bulletColor=INK, spaceAfter=8, **({"bulletFormat": "%s."} if kind == "ol" else {})))
+            items.clear()
+        kind = None
+
+    lines = md.splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.rstrip()
+        s = line.strip()
+        if not s:
+            flush_para(); flush_list()
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", s)
+        if m:
+            flush_para(); flush_list()
+            level, text = len(m.group(1)), m.group(2).strip().strip("#").strip()
+            if level == 1 and title is None:
+                title = text
+            elif level <= 2:
+                flow.append(Paragraph(_inline(text), st["h2"]))
+            else:
+                flow.append(Paragraph(_inline(text), st["h3"]))
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", s):
+            flush_para(); flush_list()
+            flow.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#D0D5DD"), spaceBefore=6, spaceAfter=10))
+            continue
+        bm = re.match(r"^[-*•]\s+(.*)$", s)
+        nm = re.match(r"^\d+[.)]\s+(.*)$", s)
+        if bm or nm:
+            flush_para()
+            new_kind = "ul" if bm else "ol"
+            if kind and kind != new_kind:
+                flush_list()
+            kind = new_kind
+            items.append((bm or nm).group(1))
+            continue
+        if s.startswith(">"):
+            flush_para(); flush_list()
+            flow.append(Paragraph(_inline(s.lstrip("> ")), st["quote"]))
+            continue
+        if items and raw.startswith((" ", "\t")):      # wrapped list line
+            items[-1] += " " + s
+            continue
+        flush_list()
+        para.append(s)
+    flush_para(); flush_list()
+    # keep each heading with the block after it
+    out = []
+    for f in flow:
+        if out and isinstance(out[-1], Paragraph) and out[-1].style.name in ("h2", "h3"):
+            out[-1] = KeepTogether([out[-1], f])
+        else:
+            out.append(f)
+    return title, out
+
+
+class NumberedCanvas(rl_canvas.Canvas):
+    """Adds 'Page X of Y' + site footer once total page count is known."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._saved = []
+
+    def showPage(self):
+        self._saved.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        total = len(self._saved)
+        for state in self._saved:
+            self.__dict__.update(state)
+            self.setFont(FONT, 8.5)
+            self.setFillColor(MUTED)
+            left = cfg.SITE_URL.replace("https://", "").replace("http://", "") or cfg.BRAND
+            self.drawString(2.3 * cm, 1.3 * cm, left)
+            self.drawRightString(A4[0] - 2.3 * cm, 1.3 * cm, f"Page {self._pageNumber} of {total}")
+            super().showPage()
+        super().save()
+
+
+def build_pdf(markdown_text, meta=None, include_meta=False, author=None, references=None, seo=None):
+    """PDF bytes: the article, then References (real source URLs) and an optional SEO details page."""
+    meta = meta or {}
+    st = make_styles()
+    title, body = markdown_to_flowables(markdown_text, st)
+    title = title or meta.get("meta_title") or f"{cfg.BRAND} article"
+    story = [Paragraph(_inline(title), st["title"]),
+             Paragraph(f"{_inline(author or cfg.PDF_AUTHOR)} · {dt.date.today().strftime('%d %B %Y')}", st["byline"])]
+    story += body
+    if references:
+        ref_block = [Paragraph("References", st["h2"])]
+        items = [ListItem(Paragraph(f'{_inline(r.get("title") or r["url"])}<br/>'
+                                    f'<link href="{_inline(r["url"])}" color="{LINK.hexval()}">{_inline(r["url"][:95])}</link>',
+                                    st["meta"]), leftIndent=14) for r in references if r.get("url")]
+        if items:
+            ref_block.append(ListFlowable(items, bulletType="1", start=1, leftIndent=16, bulletFontName=FONT,
+                                          bulletFontSize=9, bulletFormat="%s."))
+            story.append(KeepTogether(ref_block))
+    if include_meta and (meta or seo):
+        story.append(PageBreak())
+        story.append(Paragraph("SEO details", st["h2"]))
+        rows = [("Meta title", meta.get("meta_title", "")), ("Meta description", meta.get("meta_description", "")),
+                ("URL slug", meta.get("slug", ""))]
+        if seo:
+            rows += [("Primary keyword", seo.get("primary_keyword", "")),
+                     ("Secondary keywords", ", ".join(seo.get("secondary_keywords", []))),
+                     ("Search intent", seo.get("search_intent", "")), ("Quality score", seo.get("quality", ""))]
+        for label, val in rows:
+            if val:
+                story.append(Paragraph(f"<b>{label}:</b> {_inline(str(val))}", st["body"]))
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=2.3 * cm, rightMargin=2.3 * cm, topMargin=2.2 * cm,
+                            bottomMargin=2.2 * cm, title=title, author=author or cfg.PDF_AUTHOR,
+                            subject=meta.get("meta_description", ""), creator=cfg.BRAND, producer=cfg.BRAND,
+                            keywords=meta.get("slug", ""))
+    doc.build(story, canvasmaker=NumberedCanvas)
+    return buf.getvalue()
+
+
+def pdf_filename(meta, title_fallback="sehyog-article"):
+    slug = (meta or {}).get("slug") or title_fallback
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug.lower()).strip("-")[:70] or "sehyog-article"
+    return f"{slug}.pdf"
+
+
+# ====================================================================================================
+# DEEP RESEARCH
+# ====================================================================================================
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0 Safari/537.36", "Accept-Language": "en-GB,en;q=0.9"}
+HOST = urlparse(cfg.SITE_URL).netloc.replace("www.", "")
+
+
+# ───────────────────────── 1 · keyword demand (Google + DuckDuckGo autocomplete) ─────────────────────────
+def _google_suggest(q):
+    r = requests.get("https://suggestqueries.google.com/complete/search",
+                     params={"client": "firefox", "hl": "en-GB", "gl": "gb", "q": q}, headers=UA, timeout=6)
+    r.raise_for_status()
+    data = json.loads(r.content.decode("utf-8", "ignore"))
+    return [s for s in data[1] if isinstance(s, str)]
+
+
+def _ddg_suggest(q):
+    r = requests.get("https://duckduckgo.com/ac/", params={"q": q, "kl": "uk-en", "type": "list"},
+                     headers=UA, timeout=6)
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
+        return [s for s in data[1] if isinstance(s, str)]
+    return [d.get("phrase", "") for d in data if isinstance(d, dict)]
+
+
+def keyword_demand(topic, seed_kw=None, log=lambda *_: None):
+    """Collect real autocomplete suggestions around the topic. Returns list of dicts sorted by signal."""
+    base = (seed_kw or topic).lower().strip()
+    seeds = [base, f"how to {base}", f"best {base}", f"{base} uk", f"{base} for", f"what is {base}",
+             f"{base} tips", f"{base} vs", f"{base} near me", f"{base} {cfg.YEAR}"]
+    counts, source_used = {}, set()
+    for s in seeds:
+        got = []
+        for name, fn in (("Google", _google_suggest), ("DuckDuckGo", _ddg_suggest)):
+            try:
+                got = fn(s)
+                if got:
+                    source_used.add(name)
+                    break
+            except Exception:
+                continue
+        for rank, g in enumerate(got[:10]):
+            g = re.sub(r"\s+", " ", g.lower()).strip()
+            if len(g) < 4:
+                continue
+            counts.setdefault(g, {"keyword": g, "hits": 0, "best_rank": 99})
+            counts[g]["hits"] += 1
+            counts[g]["best_rank"] = min(counts[g]["best_rank"], rank + 1)
+        time.sleep(0.25)
+    tokens = set(re.findall(r"[a-z0-9+]+", base))
+    rows = []
+    for k in counts.values():
+        overlap = len(tokens & set(re.findall(r"[a-z0-9+]+", k["keyword"])))
+        k["signal"] = round(k["hits"] * 3 + (11 - min(k["best_rank"], 10)) + overlap * 2, 1)
+        rows.append(k)
+    rows.sort(key=lambda r: -r["signal"])
+    log(f"Keyword demand: {len(rows)} live search suggestions ({', '.join(sorted(source_used)) or 'no source reachable'})")
+    return rows[:40]
+
+
+# ───────────────────────── 2 · grounded web research ─────────────────────────
+RESEARCH_SYSTEM = f"""You are a senior education researcher for {cfg.BRAND} ({cfg.SITE_URL}). {cfg.ABOUT}
+Research with Google Search. Market: {cfg.MARKET}. Prefer official and authoritative UK sources
+(gov.uk, exam boards such as AQA, Pearson Edexcel, OCR, WJEC, GL Assessment, CEM, school/consortium sites, BBC Bitesize).
+Be precise: give exact dates, figures and names only when a source supports them. Never invent facts."""
+
+
+def research_prompt(topic, audience):
+    return f"""Topic: {topic}
+Audience: {audience}
+Write a research brief with these exact sections (Markdown, bullet points):
+## Key facts
+(8-14 specific, current, verifiable facts: dates, formats, scoring, requirements, changes for {cfg.YEAR}/{cfg.YEAR + 1})
+## Questions people ask
+(8-12 real questions parents and students search for)
+## What top-ranking pages cover
+(main angles and subtopics competitors use)
+## Content gaps to win
+(5-8 angles competitors miss that {cfg.BRAND} can own)
+## UK specifics
+(regional differences, exam boards, timelines)"""
+
+
+def grounded_research(topic, audience, log=lambda *_: None, api_key=None):
+    text, sources = ai.ask(research_prompt(topic, audience), system=RESEARCH_SYSTEM, temperature=0.3,
+                           grounded=True, api_key=api_key)
+    log(f"Live web research: {len(sources)} sources consulted" if sources else
+        "Live web research: search grounding unavailable on this key, used model knowledge")
+    return text, sources
+
+
+# ───────────────────────── 3 · competitor pages ─────────────────────────
+def _page_outline(src):
+    """Resolve a grounding redirect and read the real page: final URL, title, description, headings."""
+    try:
+        r = requests.get(src["uri"], headers=UA, timeout=8, allow_redirects=True)
+        if r.status_code != 200 or "html" not in r.headers.get("Content-Type", ""):
+            return None
+        soup = BeautifulSoup(r.text, "html.parser")
+        title = soup.title.get_text(" ", strip=True) if soup.title else src.get("title", "")
+        md = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+        heads = [h.get_text(" ", strip=True) for h in soup.find_all(["h1", "h2", "h3"])][:25]
+        for tag in soup(["script", "style", "nav", "header", "footer", "noscript"]):
+            tag.decompose()
+        body = soup.get_text(" ", strip=True)
+        words = len(body.split())
+        return {"url": r.url, "domain": urlparse(r.url).netloc.replace("www.", ""), "title": title[:140],
+                "description": (md.get("content") or "").strip()[:220] if md else "",
+                "headings": [h for h in heads if 3 < len(h) < 140], "words": words, "text": body[:60000]}
+    except Exception:
+        return None
+
+
+def analyse_sources(sources, log=lambda *_: None, limit=8):
+    pages = []
+    if not sources:
+        return pages
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(_page_outline, sources[:limit]):
+            if res:
+                pages.append(res)
+    log(f"Competitor analysis: read {len(pages)} of {min(len(sources), limit)} ranking pages")
+    return pages
+
+
+# ───────────────────────── 4 · Sehyog internal pages ─────────────────────────
+def site_pages(sources=None, log=lambda *_: None):
+    """Configured pages + any real sehyog.co.uk URLs surfaced by search + sitemap (if it is real XML)."""
+    pages = {u: t for t, u in cfg.KNOWN_PAGES}
+    try:
+        r = requests.get(cfg.SITEMAP_URL, headers=UA, timeout=8)
+        if r.status_code == 200 and "<urlset" in r.text[:2000]:
+            for loc in re.findall(r"<loc>(.*?)</loc>", r.text)[:200]:
+                slug = urlparse(loc).path.strip("/").split("/")[-1].replace("-", " ").strip()
+                pages.setdefault(loc.strip(), slug.title() or cfg.BRAND)
+    except Exception:
+        pass
+    if len(pages) < 3:                       # Angular SPA without a sitemap → read routes from the JS bundle
+        for path in angular_routes(log):
+            pages.setdefault(f"{cfg.SITE_URL}/{path}", nice_title(path))
+    for s in (sources or []):
+        u = s.get("url") or ""
+        if HOST in urlparse(u).netloc:
+            pages.setdefault(u, s.get("title") or cfg.BRAND)
+    log(f"Internal links: {len(pages)} Sehyog page(s) available for linking")
+    return [{"title": t, "url": u} for u, t in pages.items()]
+
+
+ACRONYMS = {"gcse": "GCSE", "ks2": "KS2", "ks3": "KS3", "sats": "SATs", "uk": "UK", "faq": "FAQ", "faqs": "FAQs",
+            "ai": "AI", "cem": "CEM", "gl": "GL", "csse": "CSSE", "fsce": "FSCE", "a": "A", "11": "11+"}
+
+
+def nice_title(path):
+    words = re.split(r"[-_/]+", path.strip("/"))
+    out = [ACRONYMS.get(w.lower(), w.capitalize()) for w in words if w]
+    t = " ".join(out).replace("11+ Plus", "11+")
+    return t or cfg.BRAND
+
+
+def relevant_pages(pages, text, n=8):
+    """Rank site pages by word overlap with the topic/keywords; always keep the homepage last."""
+    toks = set(re.findall(r"[a-z0-9]+", text.lower().replace("+", " plus ")))
+    scored = []
+    for p in pages:
+        pt = set(re.findall(r"[a-z0-9]+", (p["title"] + " " + urlparse(p["url"]).path).lower().replace("+", " plus ")))
+        scored.append((len(toks & pt), p))
+    scored.sort(key=lambda x: -x[0])
+    return [p for sc, p in scored if sc > 0][:n - 1] + [p for p in pages if urlparse(p["url"]).path in ("", "/")][:1]
+
+
+SKIP_ROUTES = re.compile(r"(^\*\*|:|login|signin|sign-in|signup|register|admin|dashboard|account|profile|logout|"
+                         r"checkout|cart|payment|reset|verify|otp|auth|callback|404|not-found|thank)", re.I)
+
+
+def angular_routes(log=lambda *_: None):
+    """Discover public page routes from the site's compiled Angular bundle (no sitemap needed)."""
+    try:
+        home = requests.get(cfg.SITE_URL + "/", headers=UA, timeout=8).text
+        scripts = re.findall(r'<script[^>]+src="([^"]+\.js)"', home)
+        found = []
+        for src in scripts[:6]:
+            url = src if src.startswith("http") else f"{cfg.SITE_URL}/{src.lstrip('/')}"
+            js = requests.get(url, headers=UA, timeout=10).text
+            found += re.findall(r'path:\s*["\']([a-zA-Z0-9][a-zA-Z0-9\-/]{2,80})["\']', js)
+        routes = []
+        for r in dict.fromkeys(found):
+            if not SKIP_ROUTES.search(r) and r not in routes:
+                routes.append(r)
+        if routes:
+            log(f"Discovered {len(routes)} site routes from the Angular build")
+        return routes[:60]
+    except Exception:
+        return []
+
+
+# ───────────────────────── 5 · SEO strategy (JSON) ─────────────────────────
+STRATEGY_SYSTEM = f"""You are the head of SEO for {cfg.BRAND} ({cfg.SITE_URL}), UK market, British English.
+{cfg.ABOUT}
+You build content strategies that outrank competitors: match search intent exactly, use real search demand,
+cover every subtopic competitors cover, then add the gaps. Titles and descriptions must be compelling, accurate,
+specific and never clickbait. Return valid JSON only."""
+
+
+def strategy_prompt(topic, audience, ctype, words, research, keywords, competitors, focus_kw):
+    kw_list = ", ".join(k["keyword"] for k in keywords[:30]) or "none available"
+    comp = "\n".join(f"- {c['domain']}: {c['title']} | H: {'; '.join(c['headings'][:8])}" for c in competitors[:6]) \
+        or "- none read"
+    return f"""Topic: {topic}
+Content type: {ctype}; target length about {words} words; audience: {audience}
+{"Required primary keyword: " + focus_kw if focus_kw else ""}
+Live search suggestions (real demand, strongest first): {kw_list}
+Competitor pages:
+{comp}
+Research brief:
+{research[:6000]}
+
+Return JSON with keys:
+"primary_keyword": best primary keyword (choose from real suggestions when possible),
+"secondary_keywords": 5-8 strings,
+"lsi_terms": 8-12 related terms,
+"search_intent": one of informational/commercial/transactional/navigational,
+"angle": one sentence unique angle for {cfg.BRAND},
+"h1": the article H1,
+"outline": list of {{"h2": str, "points": [str]}} (6-9 sections, include a FAQ section last-but-one and a closing CTA section),
+"faqs": 4-6 questions from real search demand,
+"title_candidates": 6 meta titles (50-60 characters, primary keyword near the start, end with "| Sehyog Academy" when it fits),
+"description_candidates": 6 meta descriptions (145-158 characters, primary keyword, specific benefit, active call to action),
+"slug": short lowercase hyphenated slug with the primary keyword"""
+
+
+def build_strategy(topic, audience, ctype, words, research, keywords, competitors, focus_kw, api_key=None):
+    data = ai.ask_json(strategy_prompt(topic, audience, ctype, words, research, keywords, competitors, focus_kw),
+                       system=STRATEGY_SYSTEM, temperature=0.6, api_key=api_key)
+    for k, default in (("secondary_keywords", []), ("lsi_terms", []), ("outline", []), ("faqs", []),
+                       ("title_candidates", []), ("description_candidates", [])):
+        if not isinstance(data.get(k), list):
+            data[k] = default
+    data["primary_keyword"] = (focus_kw or data.get("primary_keyword") or topic).strip()
+    data["slug"] = re.sub(r"[^a-z0-9-]+", "-", (data.get("slug") or data["primary_keyword"]).lower()).strip("-")[:75]
+    return data
+
+
+# ====================================================================================================
+# SEO SCORING, QUALITY & SCHEMA
+# ====================================================================================================
+POWER = {"guide", "tips", "how", "best", "free", "expert", "step", "complete", "proven", "practical",
+         "checklist", "explained", "essential", "ultimate", "plan", "strategy", "mistakes", "what", "why"}
+CTA = {"discover", "learn", "book", "get", "find", "start", "try", "download", "see", "explore", "prepare",
+       "plan", "boost", "join", "read", "check", "master", "build"}
+SPECIFIC = re.compile(r"\d|11\+|gcse|a-level|ks2|ks3|sats|mock|free|expert|uk|grammar|exam", re.I)
+
+
+def _has(text, kw):
+    return kw.lower() in text.lower() if kw else False
+
+
+def score_title(t, kw):
+    n, s, notes = len(t), 0, []
+    s += 30 if 50 <= n <= 60 else 18 if 42 <= n <= 65 else 5
+    if not 50 <= n <= 60:
+        notes.append(f"{n} chars")
+    if _has(t, kw):
+        s += 25
+        if t.lower().find(kw.lower()) <= len(t) * 0.4:
+            s += 10
+        else:
+            notes.append("keyword late")
+    else:
+        notes.append("no exact keyword")
+    s += 10 if re.search(r"sehyog", t, re.I) else 0
+    s += 10 if re.search(r"\d", t) else 0
+    s += 10 if POWER & set(re.findall(r"[a-z]+", t.lower())) else 0
+    s += 5 if not re.search(r"!|[A-Z]{5,}", t) else -10
+    return min(100, s), ", ".join(notes) or "strong"
+
+
+def score_description(d, kw):
+    n, s, notes = len(d), 0, []
+    s += 30 if 140 <= n <= 158 else 16 if 120 <= n <= 165 else 5
+    if not 140 <= n <= 158:
+        notes.append(f"{n} chars")
+    s += 25 if _has(d, kw) else 0
+    if not _has(d, kw):
+        notes.append("no exact keyword")
+    s += 15 if CTA & set(re.findall(r"[a-z]+", d.lower())) else 0
+    s += 15 if SPECIFIC.search(d) else 0
+    s += 15 if d.strip().endswith((".", "!", "?")) else 5
+    return min(100, s), ", ".join(notes) or "strong"
+
+
+def rank_meta(strategy):
+    kw = strategy["primary_keyword"]
+    titles = sorted(({"text": t.strip(), **dict(zip(("score", "notes"), score_title(t.strip(), kw)))}
+                     for t in strategy["title_candidates"] if isinstance(t, str) and t.strip()),
+                    key=lambda r: -r["score"])
+    descs = sorted(({"text": d.strip(), **dict(zip(("score", "notes"), score_description(d.strip(), kw)))}
+                    for d in strategy["description_candidates"] if isinstance(d, str) and d.strip()),
+                   key=lambda r: -r["score"])
+    return titles, descs
+
+
+# ───────────────────────── article prompt ─────────────────────────
+def article_system():
+    return f"""You are the senior content writer for {cfg.BRAND} ({cfg.SITE_URL}). {cfg.ABOUT}
+Audience: {cfg.MARKET}. British English. Expert, accurate, genuinely useful, E-E-A-T rich (practical experience,
+specific steps, examples a real tutor would give). Never invent statistics, results, testimonials, prices or awards.
+Use only facts from the research brief for any dates or figures. Markdown only: one '# ' H1, '## ' H2, '### ' H3,
+short paragraphs, '-' lists. No tables, no emojis, no em dashes, no meta lines, no citations in brackets."""
+
+
+def article_prompt(topic, ctype, words, audience, strategy, research, pages, notes):
+    outline = "\n".join(f"## {s.get('h2', '')}\n" + "\n".join(f"- {p}" for p in s.get("points", []))
+                        for s in strategy["outline"] if isinstance(s, dict))
+    links = "\n".join(f"- [{p['title']}]({p['url']})" for p in pages[:8])
+    return f"""Write the {ctype.lower()} now.
+Topic: {topic}
+Audience: {audience}
+Length: about {words} words
+H1: {strategy.get('h1') or topic}
+Primary keyword (use in H1, first 100 words, one H2, and naturally 3-5 times): {strategy['primary_keyword']}
+Secondary keywords (each at least once, naturally): {', '.join(strategy['secondary_keywords'])}
+Related terms to weave in: {', '.join(strategy['lsi_terms'])}
+Unique angle: {strategy.get('angle', '')}
+Outline to follow:
+{outline}
+FAQ questions to answer under '## Frequently asked questions' as '### ' questions: {'; '.join(strategy['faqs'])}
+Internal links to include naturally (2-4, exact URLs only, no other URLs):
+{links}
+Close with a short section inviting readers to {cfg.BRAND} ({cfg.CONTACT}).
+{('Extra instructions: ' + notes) if notes else ''}
+Research brief (source of truth for facts):
+{research[:7000]}"""
+
+
+# ───────────────────────── quality gate ─────────────────────────
+def extract_faqs(md):
+    faqs, in_faq, q, ans = [], False, None, []
+    for line in md.splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            if q:
+                faqs.append((q, " ".join(ans).strip())); q, ans = None, []
+            in_faq = "question" in s.lower() or "faq" in s.lower()
+            continue
+        if in_faq and s.startswith("### "):
+            if q:
+                faqs.append((q, " ".join(ans).strip()))
+            q, ans = s[4:].strip(), []
+        elif in_faq and q and s:
+            ans.append(ai.plain(s))
+    if q:
+        faqs.append((q, " ".join(ans).strip()))
+    return [(q, a) for q, a in faqs if a]
+
+
+def quality_gate(md, title, desc, kw, secondary, pages, orig=None):
+    h1 = re.findall(r"^#\s+(.+)$", md, flags=re.M)
+    h2 = re.findall(r"^##\s+(.+)$", md, flags=re.M)
+    first100 = " ".join(ai.plain(md).split()[:120])
+    links = re.findall(r"\]\((https?://[^)]+)\)", md)
+    internal = [l for l in links if cfg.SITE_URL.split("//")[-1].replace("www.", "") in l]
+    m = ai.text_metrics(md)
+    sec_used = [s for s in secondary if s.lower() in md.lower()]
+    checks = [
+        ("Single H1", len(h1) == 1, f"{len(h1)} found"),
+        ("Primary keyword in H1", bool(h1) and kw.lower() in h1[0].lower(), kw),
+        ("Primary keyword in first 100 words", kw.lower() in first100.lower(), ""),
+        ("Primary keyword in an H2", any(kw.lower() in h.lower() for h in h2), ""),
+        ("Section depth (6+ H2)", len(h2) >= 6, f"{len(h2)} sections"),
+        ("Secondary keywords covered", len(sec_used) >= max(1, len(secondary) // 2), f"{len(sec_used)}/{len(secondary)}"),
+        ("Meta title 50–60 chars", 50 <= len(title) <= 60, f"{len(title)} chars"),
+        ("Meta description 140–158 chars", 140 <= len(desc) <= 158, f"{len(desc)} chars"),
+        ("Internal links (2+)", len(internal) >= min(2, len(pages)), f"{len(internal)} links"),
+        ("FAQ section", len(extract_faqs(md)) >= 3, f"{len(extract_faqs(md))} answered"),
+        ("No AI cliches", m["AI cliches"] == 0, f"{m['AI cliches']} found"),
+        ("Readability (Flesch 50+)", m["Readability (Flesch)"] >= 50, str(m["Readability (Flesch)"])),
+        ("Sentence variety", m["Sentence variety"] >= 5, str(m["Sentence variety"])),
+    ]
+    if orig is not None:
+        checks.append(("Original wording (no copied passages)", not orig["matches"],
+                       f"{orig['score']}/100 vs {orig['checked']} sources"))
+    score = round(100 * sum(ok for _, ok, _ in checks) / len(checks))
+    return [{"Check": c, "Status": "Pass" if ok else "Review", "Detail": d} for c, ok, d in checks], score
+
+
+# ───────────────────────── originality (plagiarism vs researched sources) ─────────────────────────
+N = 8   # an 8-word identical run is the standard signal of copied text
+
+
+def _words(t):
+    return re.findall(r"[a-z0-9']+", t.lower())
+
+
+def _shingles(words):
+    return {" ".join(words[i:i + N]) for i in range(len(words) - N + 1)}
+
+
+def originality(md, sources):
+    """Compare the article with the full text of every page read during research.
+    Returns score (0-100), % of 8-word runs found in a source, and the matching sentences with their source."""
+    art_words = _words(ai.plain(md))
+    art = _shingles(art_words)
+    if not art:
+        return {"score": 100, "overlap": 0.0, "matches": [], "checked": 0}
+    src_sets = [(s.get("domain") or s.get("url", ""), _shingles(_words(s.get("text", "")))) for s in sources if s.get("text")]
+    hit = set()
+    for _, sh in src_sets:
+        hit |= art & sh
+    overlap = round(100 * len(hit) / len(art), 1)
+    matches = []
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", ai.plain(md)):
+        ws = _words(sent)
+        sh = _shingles(ws)
+        for dom, ssh in src_sets:
+            if sh & ssh:
+                matches.append({"sentence": sent.strip(), "source": dom})
+                break
+    return {"score": max(0, round(100 - overlap * 4)), "overlap": overlap, "matches": matches[:20],
+            "checked": len(src_sets)}
+
+
+def rewrite_matches(md, matches, tone):
+    """Rewrite only the flagged sentences in fresh words (facts kept), then swap them back in."""
+    if not matches:
+        return md
+    sents = [m["sentence"] for m in matches]
+    prompt = ("Rewrite each sentence below in completely original wording, keeping the same facts and meaning, "
+              "British English, natural human tone. Return JSON: {\"rewrites\": [list of strings in the same order]}.\n"
+              + json.dumps(sents, ensure_ascii=False))
+    try:
+        data = ai.ask_json(prompt, system=ai.humanizer_system(tone), temperature=0.8)
+        new = data.get("rewrites", [])
+    except ai.LLMError:
+        return md
+    out = md
+    for old, rep in zip(sents, new):
+        if isinstance(rep, str) and rep.strip():
+            pat = r"\s+".join(re.escape(w) for w in old.split()[:6])
+            m = re.search(pat, out)
+            if m:
+                end = out.find(old.split()[-1], m.start())
+                if end != -1:
+                    out = out[:m.start()] + rep.strip() + out[end + len(old.split()[-1]):]
+    return out
+
+
+# ───────────────────────── schema ─────────────────────────
+def schema_jsonld(h1, desc, slug, md):
+    url = cfg.BLOG_BASE.rstrip("/") + "/" + slug
+    today = dt.date.today().isoformat()
+    org = {"@type": "EducationalOrganization", "name": cfg.BRAND, "url": cfg.SITE_URL + "/"}
+    graph = [{"@type": "Article", "headline": h1[:110], "description": desc, "inLanguage": cfg.LANG,
+              "datePublished": today, "dateModified": today, "author": org, "publisher": org,
+              "mainEntityOfPage": {"@type": "WebPage", "@id": url}}]
+    faqs = extract_faqs(md)
+    if faqs:
+        graph.append({"@type": "FAQPage", "mainEntity": [
+            {"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": a}} for q, a in faqs]})
+    graph.append({"@type": "BreadcrumbList", "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "Home", "item": cfg.SITE_URL + "/"},
+        {"@type": "ListItem", "position": 2, "name": "Blog", "item": cfg.BLOG_BASE},
+        {"@type": "ListItem", "position": 3, "name": h1[:80], "item": url}]})
+    return json.dumps({"@context": "https://schema.org", "@graph": graph}, indent=2, ensure_ascii=False)
+
+
+# ====================================================================================================
+# PANEL 1 · CONTENT STUDIO
+# ====================================================================================================
+PANEL = {"id": "content", "phase": 1, "title": "Content Studio", "subtitle": "Research to publish-ready article"}
+ORDER = ["research", "strategy", "draft", "humanize", "publish"]
+
+
+class Run:
+    """Holds the live UI slots and pushes animation/log updates."""
+    def __init__(self, pipe_ph, log_ph, live_ph):
+        self.pipe_ph, self.log_ph, self.live_ph = pipe_ph, log_ph, live_ph
+        self.states = {k: "idle" for k in ORDER}
+        self.lines, self.progress = [], 0
+
+    def stage(self, key, state, progress=None):
+        self.states[key] = state
+        if progress is not None:
+            self.progress = progress
+        self.pipe_ph.markdown(th.pipeline(self.states, self.progress), unsafe_allow_html=True)
+
+    def log(self, msg, running=True):
+        self.lines.append((th.now(), msg))
+        self.log_ph.markdown(th.activity(self.lines, running), unsafe_allow_html=True)
+
+    def stream_into(self, gen, label):
+        text, last = "", 0.0
+        for chunk in gen:
+            text += chunk
+            if time.time() - last > 0.1:
+                self.live_ph.markdown(th.writer(text, label), unsafe_allow_html=True)
+                last = time.time()
+        self.live_ph.markdown(th.writer(text, label + " · complete", done=True), unsafe_allow_html=True)
+        return text
+
+
+def _pick_refs(competitors, sources):
+    """Real pages read during research; if none could be opened, the source domains Google returned."""
+    if competitors:
+        return [{"title": c["title"], "url": c["url"], "domain": c["domain"]} for c in competitors][:12]
+    refs = []
+    for s in sources:
+        t = (s.get("title") or "").strip().lower()
+        if t and "." in t and " " not in t and t not in {r["domain"] for r in refs}:
+            refs.append({"title": t, "url": "https://" + t, "domain": t})
+    return refs[:12]
+
+
+def run_pipeline(inp, run):
+    S = st.session_state
+    key = None
+    # 1 · RESEARCH ─────────────────────────────────────────────
+    run.stage("research", "active", 4)
+    run.log(f"Topic received: {inp['topic']}")
+    run.log("Researching the live web (Google-grounded)…")
+    try:
+        research, sources = rs.grounded_research(inp["topic"], inp["audience"], log=run.log)
+    except ai.LLMError as e:
+        run.stage("research", "error"); run.log(str(e), running=False)
+        st.error(f"Research stopped: {e}")
+        return
+    if st.session_state.get("_sx_model"):
+        run.log(f"AI model in use: {st.session_state['_sx_model']}")
+    run.stage("research", "active", 14)
+    run.log("Collecting live search demand (Google & DuckDuckGo autocomplete)…")
+    keywords = rs.keyword_demand(inp["topic"], inp["focus_kw"], log=run.log)
+    run.log("Reading top-ranking competitor pages…")
+    competitors = rs.analyse_sources(sources, log=run.log)
+    pages = rs.site_pages(competitors, log=run.log)
+    run.stage("research", "done", 25)
+
+    # 2 · STRATEGY ─────────────────────────────────────────────
+    run.stage("strategy", "active")
+    run.log("Building keyword strategy, outline and meta options…")
+    try:
+        strategy = rs.build_strategy(inp["topic"], inp["audience"], inp["ctype"], inp["words"], research,
+                                     keywords, competitors, inp["focus_kw"])
+    except ai.LLMError as e:
+        run.stage("strategy", "error"); run.log(str(e), running=False)
+        st.error(f"Strategy stopped: {e}")
+        return
+    pages = rs.relevant_pages(pages, inp["topic"] + " " + strategy["primary_keyword"] + " " +
+                              " ".join(strategy["secondary_keywords"]))
+    if len(pages) > 1:
+        run.log(f"Selected {len(pages) - 1} relevant Sehyog page(s) for internal links")
+    titles, descs = seo.rank_meta(strategy)
+    best_t = titles[0]["text"] if titles else strategy.get("h1", inp["topic"])[:60]
+    best_d = descs[0]["text"] if descs else ""
+    run.log(f"Primary keyword: {strategy['primary_keyword']} · intent: {strategy.get('search_intent', 'n/a')}")
+    if titles:
+        run.log(f"Best meta title scored {titles[0]['score']}/100 of {len(titles)} options")
+    if descs:
+        run.log(f"Best meta description scored {descs[0]['score']}/100 of {len(descs)} options")
+    run.stage("strategy", "done", 40)
+
+    # 3 · DRAFT (live) ─────────────────────────────────────────
+    run.stage("draft", "active")
+    run.log(f"Writing a {inp['words']}-word {inp['ctype'].lower()} from the research…")
+    try:
+        draft = run.stream_into(ai.stream(seo.article_prompt(inp["topic"], inp["ctype"], inp["words"], inp["audience"],
+                                                             strategy, research, pages, inp["notes"]),
+                                          system=seo.article_system(), temperature=0.7), "Drafting article")
+    except ai.LLMError as e:
+        run.stage("draft", "error"); run.log(str(e), running=False)
+        st.error(f"Drafting stopped: {e}")
+        return
+    run.log(f"Draft complete: {ai.text_metrics(draft)['Words']} words, {len(ai.cliche_hits(draft))} AI phrases detected")
+    run.stage("draft", "done", 70)
+
+    # 4 · HUMANIZE (live) ──────────────────────────────────────
+    run.stage("humanize", "active")
+    run.log("Draft handed to the Humanizer automatically…")
+    try:
+        final = run.stream_into(ai.stream(f"DRAFT:\n{draft}", system=ai.humanizer_system(inp["tone"]),
+                                          temperature=0.85), "Humanizing")
+        final, fixed = ai.cleanup_cliches(final, inp["tone"])
+        if fixed:
+            run.log(f"Polished {len(fixed)} remaining phrase(s): {', '.join(fixed)}")
+    except ai.LLMError as e:
+        run.log(f"Humanizer fallback used ({e})")
+        final = ai.rule_based_humanize(draft)
+    run.log(f"Humanized: AI phrases {len(ai.cliche_hits(draft))} → {len(ai.cliche_hits(final))}")
+    # originality: compare against every page read in research; rewrite any copied sentence automatically
+    orig = seo.originality(final, competitors)
+    if orig["checked"]:
+        run.log(f"Originality check against {orig['checked']} source pages: {orig['score']}/100")
+        for attempt in range(2):
+            if not orig["matches"]:
+                break
+            run.log(f"Rewriting {len(orig['matches'])} sentence(s) that matched a source…")
+            final = seo.rewrite_matches(final, orig["matches"], inp["tone"])
+            orig = seo.originality(final, competitors)
+            run.log(f"Originality after rewrite: {orig['score']}/100")
+    else:
+        run.log("Originality check skipped: no source pages could be read this run")
+    run.stage("humanize", "done", 90)
+
+    # 5 · PUBLISH PACK ─────────────────────────────────────────
+    run.stage("publish", "active")
+    run.log("Running SEO quality gate and generating schema…")
+    checks, score = seo.quality_gate(final, best_t, best_d, strategy["primary_keyword"],
+                                     strategy["secondary_keywords"], pages, orig if orig["checked"] else None)
+    h1 = next((l[2:].strip() for l in final.splitlines() if l.startswith("# ")), strategy.get("h1", inp["topic"]))
+    meta = {"meta_title": best_t, "meta_description": best_d, "slug": strategy["slug"]}
+    refs = _pick_refs(competitors, sources)
+    r = {"inp": inp, "research": research, "keywords": keywords, "competitors": competitors, "pages": pages,
+         "strategy": strategy, "titles": titles, "descs": descs, "draft": draft, "final": final, "meta": meta,
+         "h1": h1, "checks": checks, "score": score, "refs": refs, "orig": orig,
+         "m_before": ai.text_metrics(draft), "m_after": ai.text_metrics(final)}
+    _rebuild(r)
+    run.log(f"Quality score {score}/100 · PDF ready · schema ready", running=False)
+    run.stage("publish", "done", 100)
+    run.live_ph.empty()
+    S.p1 = r
+
+
+def _rebuild(r):
+    r["schema"] = seo.schema_jsonld(r["h1"], r["meta"]["meta_description"], r["meta"]["slug"], r["final"])
+    r["pdf"] = pdf.build_pdf(r["final"], r["meta"], include_meta=r["inp"]["seo_page"], references=r["refs"],
+                             seo={**r["strategy"], "quality": f"{r['score']}/100"})
+    r["file"] = pdf.pdf_filename(r["meta"])
+
+
+# ───────────────────────── results ─────────────────────────
+def _results_summary(r):
+    m = r["m_after"]
+    st.markdown(th.kpis([(f"{r['score']}/100", "SEO quality score", "ok" if r["score"] >= 80 else "warn"),
+                         (m["Words"], "Words", ""), (m["AI cliches"], "AI phrases left", "ok" if not m["AI cliches"] else "warn"),
+                         (f'{r["orig"]["score"]}/100' if r["orig"]["checked"] else "n/a", "Originality",
+                          "ok" if r["orig"]["checked"] and not r["orig"]["matches"] else "warn")]), unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    c1.download_button("Download PDF", r["pdf"], r["file"], "application/pdf", type="primary", width="stretch")
+    c2.download_button("Download Markdown", r["final"], r["file"].replace(".pdf", ".md"), "text/markdown", width="stretch")
+    st.markdown(th.card(f'<div style="font-size:12px;color:#8C98B3;margin-bottom:4px">Meta title · {len(r["meta"]["meta_title"])} chars</div>'
+                        f'<div style="font-weight:600;color:#8FB0FF;font-size:15px;margin-bottom:10px">{th.esc(r["meta"]["meta_title"])}</div>'
+                        f'<div style="font-size:12px;color:#8C98B3;margin-bottom:4px">{th.esc(cfg.BLOG_BASE + r["meta"]["slug"])}</div>'
+                        f'<div style="font-size:13.5px;color:#C9D2E6">{th.esc(r["meta"]["meta_description"])}</div>'
+                        f'<div style="font-size:12px;color:#8C98B3;margin-top:6px">{len(r["meta"]["meta_description"])} chars</div>',
+                        "Search preview"), unsafe_allow_html=True)
+
+
+def _results_tabs(r):
+    t1, t2, t3, t4, t5 = st.tabs(["Article", "SEO Pack", "Research", "Quality", "Draft vs Final"])
+    with t1:
+        st.markdown(r["final"])
+        if r["refs"]:
+            st.markdown("#### References")
+            st.markdown(th.sources_list(r["refs"]), unsafe_allow_html=True)
+    with t2:
+        s = r["strategy"]
+        a, b = st.columns(2)
+        with a:
+            st.markdown("**Meta title**")
+            st.code(r["meta"]["meta_title"], language=None, wrap_lines=True)
+            st.markdown("**Meta description**")
+            st.code(r["meta"]["meta_description"], language=None, wrap_lines=True)
+            st.markdown("**URL slug**")
+            st.code(r["meta"]["slug"], language=None, wrap_lines=True)
+        with b:
+            st.markdown(f"**Primary keyword** · {th.esc(s.get('search_intent', ''))} intent", unsafe_allow_html=True)
+            st.markdown(th.tags([s["primary_keyword"]] + s["secondary_keywords"], s["primary_keyword"]), unsafe_allow_html=True)
+            st.markdown("**Related terms**")
+            st.markdown(th.tags(s["lsi_terms"]), unsafe_allow_html=True)
+            st.markdown(f"**Angle**  \n{s.get('angle', '')}")
+        if len(r["titles"]) > 1 or len(r["descs"]) > 1:
+            st.markdown("**Meta options, scored**")
+            ti = st.selectbox("Meta title", range(len(r["titles"])), format_func=lambda i: f"{r['titles'][i]['score']}/100 · {r['titles'][i]['text']}",
+                              index=next((i for i, t in enumerate(r["titles"]) if t["text"] == r["meta"]["meta_title"]), 0),
+                              key="p1_title_pick") if r["titles"] else None
+            di = st.selectbox("Meta description", range(len(r["descs"])), format_func=lambda i: f"{r['descs'][i]['score']}/100 · {r['descs'][i]['text']}",
+                              index=next((i for i, d in enumerate(r["descs"]) if d["text"] == r["meta"]["meta_description"]), 0),
+                              key="p1_desc_pick") if r["descs"] else None
+            new_t = r["titles"][ti]["text"] if ti is not None else r["meta"]["meta_title"]
+            new_d = r["descs"][di]["text"] if di is not None else r["meta"]["meta_description"]
+            if (new_t, new_d) != (r["meta"]["meta_title"], r["meta"]["meta_description"]):
+                r["meta"].update(meta_title=new_t, meta_description=new_d)
+                r["checks"], r["score"] = seo.quality_gate(r["final"], new_t, new_d, s["primary_keyword"], s["secondary_keywords"], r["pages"],
+                                                           r["orig"] if r["orig"]["checked"] else None)
+                _rebuild(r)
+                st.rerun()
+        st.markdown("**Structured data (JSON-LD)** · Article + FAQPage + BreadcrumbList")
+        st.code(f'<script type="application/ld+json">\n{r["schema"]}\n</script>', language="html", wrap_lines=True)
+    with t3:
+        a, b = st.columns([3, 2])
+        with a:
+            st.markdown(r["research"])
+        with b:
+            st.markdown("**Live search demand**")
+            if r["keywords"]:
+                st.dataframe(pd.DataFrame(r["keywords"])[["keyword", "signal"]].head(25), hide_index=True,
+                             width="stretch", height=420)
+            else:
+                st.caption("Autocomplete sources were not reachable for this run.")
+        if r["competitors"]:
+            st.markdown("**Top-ranking pages analysed**")
+            st.dataframe(pd.DataFrame([{"Domain": c["domain"], "Title": c["title"], "Words": c["words"],
+                                        "H2/H3 covered": len(c["headings"]), "URL": c["url"]} for c in r["competitors"]]),
+                         hide_index=True, width="stretch", column_config={"URL": st.column_config.LinkColumn()})
+    with t4:
+        a, b = st.columns([3, 2])
+        with a:
+            st.markdown(th.card(th.checklist(r["checks"]), f"SEO quality gate · {r['score']}/100"), unsafe_allow_html=True)
+            o = r["orig"]
+            if o["checked"]:
+                body = (f'<div style="font-size:13.5px;color:#C9D2E6">{o["overlap"]}% of 8-word phrases matched '
+                        f'{o["checked"]} researched pages. ' + ("No copied passages remain." if not o["matches"] else
+                        f'{len(o["matches"])} sentence(s) still match:') + "</div>")
+                body += "".join(f'<div style="font-size:12.5px;color:#E9A23B;margin-top:6px">“{th.esc(m["sentence"][:160])}” · {th.esc(m["source"])}</div>'
+                                for m in o["matches"][:8])
+                st.markdown(th.card(body, f"Originality · {o['score']}/100"), unsafe_allow_html=True)
+            st.caption("Scores are computed from the text itself: SEO checks, readability, sentence variety, AI-phrase scan "
+                       "and an exact-wording comparison with every source page read during research. They are not a "
+                       "whole-web plagiarism scan or an AI-detector verdict; for a final whole-web check run the article "
+                       "through a checker such as Copyscape before publishing.")
+        with b:
+            st.dataframe(pd.DataFrame([{"Metric": k, "Draft": r["m_before"][k], "Final": r["m_after"][k]} for k in r["m_before"]]),
+                         hide_index=True, width="stretch")
+    with t5:
+        a, b = st.columns(2)
+        a.markdown("**AI draft**")
+        a.text_area("draft", r["draft"], height=460, label_visibility="collapsed", key="p1_draft_view")
+        b.markdown("**Humanized final** (editable)")
+        edited = b.text_area("final", r["final"], height=460, label_visibility="collapsed", key="p1_final_edit")
+        if edited.strip() != r["final"].strip():
+            if st.button("Apply edits and rebuild PDF", type="primary"):
+                r["final"] = edited
+                r["m_after"] = ai.text_metrics(edited)
+                r["orig"] = seo.originality(edited, r["competitors"])
+                r["checks"], r["score"] = seo.quality_gate(edited, r["meta"]["meta_title"], r["meta"]["meta_description"],
+                                                           r["strategy"]["primary_keyword"], r["strategy"]["secondary_keywords"], r["pages"],
+                                                           r["orig"] if r["orig"]["checked"] else None)
+                _rebuild(r)
+                st.rerun()
+
+
+# ───────────────────────── page ─────────────────────────
+def render(engine_ready):
+    S = st.session_state
+    pipe_ph = st.empty()
+    done = {k: "done" for k in ORDER} if S.get("p1") else {}
+    pipe_ph.markdown(th.pipeline(done, 100 if S.get("p1") else None), unsafe_allow_html=True)
+
+    left, right = st.columns([4, 7], gap="large")
+    with left:
+        with st.form("p1_form", border=False):
+            topic = st.text_input("Topic", key="p1_topic", placeholder="e.g. 11+ exam preparation timeline for Year 5")
+            with st.expander("Options"):
+                ctype = st.selectbox("Content type", cfg.CONTENT_TYPES)
+                words = st.select_slider("Length (words)", [800, 1000, 1200, 1500, 1800, 2200], value=1500)
+                tone = st.selectbox("Voice", cfg.TONES)
+                focus_kw = st.text_input("Focus keyword (optional, otherwise chosen from research)", key="p1_focus")
+                audience = st.text_input("Audience", cfg.AUDIENCE_DEFAULT)
+                notes = st.text_area("Extra instructions (optional)", height=70)
+                seo_page = st.checkbox("Add an SEO details page to the PDF", value=True)
+            go = st.form_submit_button("Research & Generate", type="primary", width="stretch", disabled=not engine_ready)
+        log_ph = st.empty()
+        if S.get("p1") and not go:
+            log_ph.markdown(th.activity(S.get("p1_log", []), running=False), unsafe_allow_html=True)
+    with right:
+        live_ph = st.empty()
+        if go:
+            if not topic.strip():
+                st.warning("Enter a topic to start.")
+            else:
+                S.pop("p1", None)
+                run = Run(pipe_ph, log_ph, live_ph)
+                run_pipeline({"topic": topic.strip(), "ctype": ctype, "words": words, "tone": tone,
+                              "focus_kw": focus_kw.strip(), "audience": audience.strip() or cfg.AUDIENCE_DEFAULT,
+                              "notes": notes.strip(), "seo_page": seo_page}, run)
+                S.p1_log = run.lines
+        if S.get("p1"):
+            _results_summary(S.p1)
+        elif not go:
+            live_ph.markdown(th.empty_state("Ready when you are",
+                                            "Enter a topic. The studio researches it live, builds the keyword strategy, "
+                                            "writes the article, humanizes it and prepares the PDF, meta and schema automatically."),
+                             unsafe_allow_html=True)
+    if S.get("p1"):
+        _results_tabs(S.p1)
+
+
+# ====================================================================================================
+# APP SHELL & NAVIGATION
+# ====================================================================================================
+# ===== APP UI =====
+th.inject()
+
+PANELS = [
+    {**PANEL, "render": render},
+    {"id": "audit", "phase": 2, "title": "Site Audit", "subtitle": "Weekly on-page, repository and technical health",
+     "render": None, "coming": ["GitHub repository and sitemap crawl with a configurable URL limit",
+                                "404/500 errors, redirect chains, titles, descriptions, H1/H2 structure",
+                                "Broken internal links with the exact page and error",
+                                "Schema and E-E-A-T quality gate with mandatory human approval"]},
+    {"id": "indexing", "phase": 3, "title": "Indexing", "subtitle": "New page detection and instant indexing",
+     "render": None, "coming": ["Repository and sitemap diff to detect new pages", "Indexed, pending and missed status",
+                                "Automatic IndexNow submission and Google Indexing API hook"]},
+    {"id": "growth", "phase": 4, "title": "Growth", "subtitle": "Rankings, reviews, social and AI visibility",
+     "render": None, "coming": ["Keyword positions with week-on-week change", "UK trending topics and news",
+                                "Google Business Profile review replies for approval", "Instagram and Facebook weekly metrics",
+                                "AI visibility and digital PR outreach", "Reserved slot for the sub-module on hold"]},
+    {"id": "report", "phase": 5, "title": "Weekly Report", "subtitle": "One trigger, one unified report",
+     "render": None, "coming": ["Unified HTML report with status indicators and action items",
+                                "Single run-all trigger and weekly GitHub Actions schedule",
+                                "Automatic save to Google Drive with instant download"]},
+]
+
+S = st.session_state
+S.setdefault("panel", PANELS[0]["id"])
+
+engine_ready, engine_reason = ai.engine_status()
+
+with st.sidebar:
+    th.brand_block(cfg.BRAND, "AI Studio")
+    st.markdown(f'<div class="sx-navlabel">Website</div>'
+                f'<div style="font-size:13px;color:#C9D2E6;margin-left:6px">{th.esc(cfg.SITE_URL.replace("https://", ""))}</div>',
+                unsafe_allow_html=True)
+
+# Top navigation: always visible on every screen size
+nav = st.columns(len(PANELS))
+for col, p in zip(nav, PANELS):
+    with col:
+        st.markdown('<span class="sx-navmark"></span>', unsafe_allow_html=True)
+        label = p["title"] if p["render"] else f"{p['title']} · P{p['phase']}"
+        if st.button(label, key=f"nav_{p['id']}", width="stretch", type="primary" if S.panel == p["id"] else "secondary"):
+            S.panel = p["id"]
+            st.rerun()
+
+current = next(p for p in PANELS if p["id"] == S.panel)
+th.header(current["title"], current["subtitle"], [
+    ("AI engine", "Online" if engine_ready else "Offline", "on" if engine_ready else "off"),
+    ("Site", cfg.SITE_URL.replace("https://www.", ""), "on"),
+    ("Market", "UK", "on"),
+    ("Build", APP_VERSION, "on"),
+])
+if not engine_ready and engine_reason:
+    st.warning(engine_reason)
+if current["render"]:
+    current["render"](engine_ready)
+else:
+    th.locked_panel(current["phase"], current["title"], current["coming"])
