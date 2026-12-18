@@ -8,7 +8,7 @@ Secrets (App → Settings → Secrets):
 Panel 1 (Content Studio) is live: research → SEO strategy → draft → humanize → publish pack.
 Panels 2–5 are reserved slots that unlock phase by phase.
 """
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
 
 import streamlit as st
 
@@ -1165,15 +1165,70 @@ Return JSON with keys:
 "slug": short lowercase hyphenated slug with the primary keyword"""
 
 
+_TEXT_KEYS = ("text", "question", "q", "title", "keyword", "term", "value", "name", "description", "h2", "heading", "point")
+
+
+def _as_text(v):
+    """Turn whatever the model returned (string, dict, list, number) into clean text."""
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, dict):
+        for k in _TEXT_KEYS:
+            if isinstance(v.get(k), str) and v[k].strip():
+                return v[k].strip()
+        for x in v.values():
+            if isinstance(x, str) and x.strip():
+                return x.strip()
+        return ""
+    if isinstance(v, (list, tuple)):
+        return ", ".join(t for t in (_as_text(x) for x in v) if t)
+    return str(v).strip()
+
+
+def _text_list(v):
+    if isinstance(v, str):
+        v = [x for x in re.split(r"\n|;", v) if x.strip()]
+    if isinstance(v, dict):
+        v = list(v.values())
+    if not isinstance(v, (list, tuple)):
+        return []
+    out = [_as_text(x) for x in v]
+    return list(dict.fromkeys(t for t in out if t))
+
+
+def _outline(v):
+    if isinstance(v, dict):
+        v = [{"h2": k, "points": p} for k, p in v.items()]
+    if not isinstance(v, (list, tuple)):
+        return []
+    out = []
+    for sec in v:
+        if isinstance(sec, dict):
+            h2 = _as_text(sec.get("h2") or sec.get("heading") or sec.get("title") or sec.get("section") or "")
+            pts = _text_list(sec.get("points") or sec.get("bullets") or sec.get("subpoints") or sec.get("h3") or [])
+        else:
+            h2, pts = _as_text(sec), []
+        if h2:
+            out.append({"h2": h2, "points": pts})
+    return out
+
+
 def build_strategy(topic, audience, ctype, words, research, keywords, competitors, focus_kw, api_key=None):
     data = ai.ask_json(strategy_prompt(topic, audience, ctype, words, research, keywords, competitors, focus_kw),
                        system=STRATEGY_SYSTEM, temperature=0.6, api_key=api_key)
-    for k, default in (("secondary_keywords", []), ("lsi_terms", []), ("outline", []), ("faqs", []),
-                       ("title_candidates", []), ("description_candidates", [])):
-        if not isinstance(data.get(k), list):
-            data[k] = default
-    data["primary_keyword"] = (focus_kw or data.get("primary_keyword") or topic).strip()
-    data["slug"] = re.sub(r"[^a-z0-9-]+", "-", (data.get("slug") or data["primary_keyword"]).lower()).strip("-")[:75]
+    if isinstance(data, list):                      # some models wrap the object in a list
+        data = next((x for x in data if isinstance(x, dict)), {})
+    if not isinstance(data, dict):
+        data = {}
+    for k in ("secondary_keywords", "lsi_terms", "faqs", "title_candidates", "description_candidates"):
+        data[k] = _text_list(data.get(k))
+    data["outline"] = _outline(data.get("outline"))
+    for k in ("search_intent", "angle", "h1"):
+        data[k] = _as_text(data.get(k))
+    data["primary_keyword"] = (focus_kw or _as_text(data.get("primary_keyword")) or topic).strip()
+    data["slug"] = re.sub(r"[^a-z0-9-]+", "-", (_as_text(data.get("slug")) or data["primary_keyword"]).lower()).strip("-")[:75]
     return data
 
 
@@ -1366,8 +1421,9 @@ def rewrite_matches(md, matches, tone):
               + json.dumps(sents, ensure_ascii=False))
     try:
         data = ai.ask_json(prompt, system=ai.humanizer_system(tone), temperature=0.8)
-        new = data.get("rewrites", [])
-    except ai.LLMError:
+        new = data.get("rewrites", []) if isinstance(data, dict) else data
+        new = [_as_text(x) for x in new] if isinstance(new, list) else []
+    except Exception:
         return md
     out = md
     for old, rep in zip(sents, new):
@@ -1705,9 +1761,16 @@ def render(engine_ready):
             else:
                 S.pop("p1", None)
                 run = Run(pipe_ph, log_ph, live_ph)
-                run_pipeline({"topic": topic.strip(), "ctype": ctype, "words": words, "tone": tone,
-                              "focus_kw": focus_kw.strip(), "audience": audience.strip() or cfg.AUDIENCE_DEFAULT,
-                              "notes": notes.strip(), "seo_page": seo_page}, run)
+                try:
+                    run_pipeline({"topic": topic.strip(), "ctype": ctype, "words": words, "tone": tone,
+                                  "focus_kw": focus_kw.strip(), "audience": audience.strip() or cfg.AUDIENCE_DEFAULT,
+                                  "notes": notes.strip(), "seo_page": seo_page}, run)
+                except Exception as e:                      # never show a crash page
+                    stage = next((k for k in ORDER if run.states.get(k) == "active"), "publish")
+                    run.stage(stage, "error")
+                    run.log(f"Stopped: {type(e).__name__}: {str(e)[:160]}", running=False)
+                    st.error(f"The run stopped at {stage}. Please click Research & Generate again. "
+                             f"Details: {type(e).__name__}: {str(e)[:160]}")
                 S.p1_log = run.lines
         if S.get("p1"):
             _results_summary(S.p1)
