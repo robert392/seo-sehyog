@@ -1,0 +1,7 @@
+streamlit>=1.50
+google-genai>=1.0
+reportlab>=4.0
+requests
+beautifulsoup4
+pandas
+selenium>=4.20
